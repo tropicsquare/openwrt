@@ -1,0 +1,8 @@
+# Configuration additions for libtropic-pkcs11 integration
+# Append these to your .config file
+
+# Enable libtropic-pkcs11 package
+CONFIG_PACKAGE_libtropic-pkcs11=y
+
+# Optional: If you want to include it in the firmware image
+CONFIG_TARGET_ROOTFS_INCLUDE_LIBTROPIC_PKCS11=y
