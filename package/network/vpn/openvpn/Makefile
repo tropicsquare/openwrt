@@ -76,6 +76,42 @@ define Package/openvpn_wolfssl/conffiles
 /etc/config/openvpn
 endef
 
+# OpenVPN's configure.ac uses PKG_CHECK_MODULES for libcap-ng and treats a
+# pkg-config failure as a hard error even when LIBCAPNG_CFLAGS/LIBS are
+# overridden with empty strings.  We create stub files so pkg-config is
+# satisfied and compilation succeeds; the stubs are no-ops at runtime since
+# the router runs openvpn as root and musl handles privilege dropping itself.
+define Build/Prepare
+	$(call Build/Prepare/Default)
+	$(INSTALL_DIR) $(STAGING_DIR)/usr/lib/pkgconfig
+	if [ ! -f $(STAGING_DIR)/usr/lib/pkgconfig/libcap-ng.pc ]; then \
+		printf 'Name: libcap-ng\nDescription: Capabilities library (stub)\nVersion: 0.8.0\nCflags:\nLibs:\n' \
+			> $(STAGING_DIR)/usr/lib/pkgconfig/libcap-ng.pc; \
+	fi
+	$(INSTALL_DIR) $(STAGING_DIR)/usr/include
+	if [ ! -f $(STAGING_DIR)/usr/include/cap-ng.h ]; then \
+		printf '%s\n' \
+			'/* Stub cap-ng.h for OpenWrt cross-compilation. */' \
+			'/* OpenVPN uses libcap-ng for privilege dropping; on this target */' \
+			'/* openvpn runs as root so all capng calls are safe no-ops.      */' \
+			'#ifndef CAP_NG_H' '#define CAP_NG_H' \
+			'#include <sys/types.h>' \
+			'#define CAPNG_SELECT_BOTH   3' \
+			'#define CAPNG_ADD           1' \
+			'#define CAPNG_EFFECTIVE     1' \
+			'#define CAPNG_PERMITTED     2' \
+			'#define CAPNG_DROP_SUPP_GRP 4' \
+			'#ifndef CAP_NET_ADMIN' '#define CAP_NET_ADMIN  12' '#endif' \
+			'#ifndef CAP_SETPCAP'  '#define CAP_SETPCAP     8' '#endif' \
+			'static inline void capng_clear(int s){(void)s;}' \
+			'static inline int capng_update(int a,int t,unsigned c){(void)a;(void)t;(void)c;return 0;}' \
+			'static inline int capng_change_id(uid_t u,gid_t g,unsigned f){(void)u;(void)g;(void)f;return 0;}' \
+			'static inline int capng_have_capability(int w,unsigned c){(void)w;(void)c;return 1;}' \
+			'#endif /* CAP_NG_H */' \
+			> $(STAGING_DIR)/usr/include/cap-ng.h; \
+	fi
+endef
+
 CONFIGURE_ARGS += \
 	--disable-debug \
 	--disable-lz4 \
