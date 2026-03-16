@@ -32,7 +32,14 @@ start_instance() {
 		--cd "$OPENVPN_CONF_DIR" \
 		--config "$config" \
 		--writepid "/var/run/openvpn-${cfg}.pid"
-	procd_set_param respawn
+	# PKCS#11 hardware tokens (e.g. TROPIC01) need SPI initialisation time
+	# after boot.  Use a 30-second respawn delay and allow 10 retries so
+	# the second attempt fires after the hardware is ready (~30 s post-boot).
+	if grep -q "pkcs11-providers" "$config" 2>/dev/null; then
+		procd_set_param respawn 120 30 10
+	else
+		procd_set_param respawn
+	fi
 	procd_set_param stderr 1
 	procd_set_param pidfile "/var/run/openvpn-${cfg}.pid"
 	procd_close_instance
