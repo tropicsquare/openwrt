@@ -1,0 +1,91 @@
+#!/bin/sh /etc/rc.common
+# /etc/init.d/tropic01-aws
+#
+# procd init script for the TROPIC01 AWS IoT telemetry service.
+#
+# This service does NOT start automatically at boot alongside OpenVPN.
+# TROPIC01 supports only one SPI session; OpenVPN holds the SPI bus
+# at boot (START=90).  This service is intentionally set to START=95
+# but only runs when explicitly called (start/stop/publish).
+#
+# Recommended use cases:
+#   - Scheduled telemetry: add a cron entry to call tropic01-aws-connect
+#   - Manual publish:      service tropic01-aws publish
+#   - UCI-driven config:   /etc/config/tropic01-aws
+
+START=95
+STOP=05
+
+USE_PROCD=1
+
+CONFIG_FILE=/etc/config/tropic01-aws
+CERT_DIR=/etc/ssl/tropic01-aws
+
+log() { logger -t tropic01-aws "$*"; }
+
+_load_config() {
+    AWS_ENDPOINT=""
+    AWS_PORT=8883
+    AWS_TOPIC="dt/tropic01-router/messages/events/"
+    AWS_CLIENT_ID="tropic01-router"
+    AWS_ROOT_CA="$CERT_DIR/AmazonRootCA1.pem"
+    AWS_DEVICE_CERT="$CERT_DIR/device.pem"
+    AWS_KEY_URI="pkcs11:id=%01;type=private"
+
+    if [ -f "$CONFIG_FILE" ]; then
+        config_load tropic01-aws
+        config_get AWS_ENDPOINT  main endpoint  "$AWS_ENDPOINT"
+        config_get AWS_PORT      main port      "$AWS_PORT"
+        config_get AWS_TOPIC     main topic     "$AWS_TOPIC"
+        config_get AWS_CLIENT_ID main client_id "$AWS_CLIENT_ID"
+        config_get AWS_ROOT_CA   main root_ca   "$AWS_ROOT_CA"
+    fi
+}
+
+start_service() {
+    _load_config
+
+    if [ -z "$AWS_ENDPOINT" ]; then
+        log "AWS endpoint not configured — set it in /etc/config/tropic01-aws"
+        log "Example: uci set tropic01-aws.main.endpoint=abc123.iot.eu-west-1.amazonaws.com"
+        return 0
+    fi
+
+    log "AWS IoT endpoint: $AWS_ENDPOINT, topic: $AWS_TOPIC"
+    log "Use 'service tropic01-aws publish' to send a telemetry message"
+
+    # No persistent procd instance: this service is used for on-demand
+    # publishes via the 'publish' extra_command, not for long-running daemons.
+}
+
+stop_service() {
+    log "tropic01-aws service stopped"
+}
+
+# Extra command: publish one telemetry message
+publish() {
+    _load_config
+
+    if [ -z "$AWS_ENDPOINT" ]; then
+        echo "Error: AWS endpoint not configured"
+        echo "  uci set tropic01-aws.main.endpoint=<your-endpoint>"
+        return 1
+    fi
+
+    tropic01-aws-connect \
+        --endpoint  "$AWS_ENDPOINT" \
+        --port      "$AWS_PORT" \
+        --root-ca   "$AWS_ROOT_CA" \
+        --cert      "$AWS_DEVICE_CERT" \
+        --key-uri   "$AWS_KEY_URI" \
+        --client-id "$AWS_CLIENT_ID" \
+        --topic     "$AWS_TOPIC"
+}
+
+status() {
+    tropic01-aws-status
+}
+
+EXTRA_COMMANDS="publish status"
+EXTRA_HELP="        publish  Publish one telemetry message to AWS IoT Core
+        status   Show TROPIC01 AWS IoT provisioning and connection state"
