@@ -1,10 +1,14 @@
 /*
- * tropic01-aws-pub — minimal AWS IoT Core MQTT publisher over mTLS
+ * tropic01-aws-pub — AWS IoT Core MQTT publisher over mTLS using coreMQTT
  *
  * Uses OpenSSL 3.x OSSL_STORE to load the private key from TROPIC01 ECC slot 1
  * via the pkcs11-provider (activated through OPENSSL_CONF pointing at
  * openssl-aws.cnf).  The device certificate is loaded from a PEM file that was
  * written to /etc/ssl/tropic01-aws/device.pem at provisioning time.
+ *
+ * The MQTT layer is implemented using FreeRTOS coreMQTT v2.3.1.  The TLS
+ * socket (OpenSSL SSL*) is wrapped in a TransportInterface_t so coreMQTT
+ * drives all packet serialisation and the CONNACK/PUBACK state machine.
  *
  * Usage:
  *   tropic01-aws-pub <endpoint> <port> <ca_file> <cert_pem> <key_uri>
@@ -29,7 +33,9 @@
  *  - Clean session, QoS 0, no persistence needed for telemetry
  *
  * Build:
- *   $(TARGET_CC) -o tropic01-aws-pub tropic01-aws-pub.c -lssl -lcrypto
+ *   $(TARGET_CC) -o tropic01-aws-pub tropic01-aws-pub.c \
+ *     -I$(STAGING_DIR)/usr/include/coreMQTT \
+ *     -lcoreMQTT -lssl -lcrypto
  */
 
 #include <stdio.h>
@@ -37,7 +43,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <stdint.h>
-#include <errno.h>
+#include <time.h>
 #include <sys/types.h>
 #include <sys/socket.h>
 #include <netdb.h>
@@ -47,103 +53,77 @@
 #include <openssl/store.h>
 #include <openssl/x509.h>
 
+/* coreMQTT — transport-agnostic MQTT 3.1.1 library */
+#include "core_mqtt.h"
+
 /* --------------------------------------------------------------------------
- * MQTT 3.1.1 helpers
+ * coreMQTT transport interface: wrap OpenSSL SSL* send/recv
  * ------------------------------------------------------------------------*/
 
-/* Write a MQTT variable-length-encoded integer */
-static int mqtt_write_varlen(uint8_t *buf, uint32_t val)
-{
-    int i = 0;
-    do {
-        buf[i] = val & 0x7f;
-        val >>= 7;
-        if (val)
-            buf[i] |= 0x80;
-        i++;
-    } while (val && i < 4);
-    return i;
-}
-
-/* Write a UTF-8 MQTT string (2-byte length prefix + bytes) */
-static int mqtt_write_str(uint8_t *buf, const char *s)
-{
-    uint16_t len = (uint16_t)strlen(s);
-    buf[0] = (len >> 8) & 0xff;
-    buf[1] =  len       & 0xff;
-    memcpy(buf + 2, s, len);
-    return 2 + len;
-}
-
 /*
- * Build a MQTT CONNECT packet.
- * Returns total packet length.
+ * NetworkContext holds the live SSL connection.  This is the opaque
+ * pointer that coreMQTT passes back into our send/recv callbacks.
  */
-static int mqtt_build_connect(uint8_t *pkt, size_t pkt_max,
-                              const char *client_id)
+struct NetworkContext {
+    SSL *ssl;
+};
+
+static int32_t tls_send(NetworkContext_t *pCtx,
+                        const void *pBuf, size_t bytes)
 {
-    uint8_t  payload[256];
-    int      plen = 0;
-
-    /* Payload: client identifier */
-    plen += mqtt_write_str(payload + plen, client_id);
-
-    /* Variable header: protocol name + level + flags + keepalive */
-    uint8_t vhdr[10];
-    int     vlen = 0;
-    vlen += mqtt_write_str(vhdr + vlen, "MQTT"); /* protocol name */
-    vhdr[vlen++] = 0x04;  /* protocol level: 3.1.1       */
-    vhdr[vlen++] = 0x02;  /* connect flags: clean session */
-    vhdr[vlen++] = 0x00;  /* keepalive MSB = 0            */
-    vhdr[vlen++] = 0x3c;  /* keepalive LSB = 60 s         */
-
-    uint32_t remaining = (uint32_t)(vlen + plen);
-
-    /* Fixed header */
-    int off = 0;
-    if ((size_t)(1 + 4 + vlen + plen) > pkt_max)
+    int n = SSL_write(pCtx->ssl, pBuf, (int)bytes);
+    if (n <= 0) {
+        int err = SSL_get_error(pCtx->ssl, n);
+        if (err == SSL_ERROR_WANT_WRITE)
+            return 0;   /* retry */
+        fprintf(stderr, "tropic01-aws-pub: SSL_write error %d\n", err);
         return -1;
-    pkt[off++] = 0x10; /* CONNECT */
-    off += mqtt_write_varlen(pkt + off, remaining);
-    memcpy(pkt + off, vhdr, vlen); off += vlen;
-    memcpy(pkt + off, payload, plen); off += plen;
-    return off;
+    }
+    return (int32_t)n;
 }
 
-/*
- * Build a MQTT PUBLISH packet (QoS 0, no packet ID).
- * Returns total packet length, or -1 if buffer too small.
- */
-static int mqtt_build_publish(uint8_t *pkt, size_t pkt_max,
-                              const char *topic, const char *payload)
+static int32_t tls_recv(NetworkContext_t *pCtx,
+                        void *pBuf, size_t bytes)
 {
-    uint16_t tlen     = (uint16_t)strlen(topic);
-    uint32_t plen     = (uint32_t)strlen(payload);
-    uint32_t remaining = 2 + tlen + plen;     /* topic + payload, no packet id */
-
-    size_t total = 1 + 4 + 2 + tlen + plen;
-    if (total > pkt_max)
+    int n = SSL_read(pCtx->ssl, pBuf, (int)bytes);
+    if (n <= 0) {
+        int err = SSL_get_error(pCtx->ssl, n);
+        if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_ZERO_RETURN)
+            return 0;   /* no data yet / clean shutdown */
+        fprintf(stderr, "tropic01-aws-pub: SSL_read error %d\n", err);
         return -1;
-
-    int off = 0;
-    pkt[off++] = 0x30; /* PUBLISH, QoS 0, no retain */
-    off += mqtt_write_varlen(pkt + off, remaining);
-    pkt[off++] = (tlen >> 8) & 0xff;
-    pkt[off++] =  tlen       & 0xff;
-    memcpy(pkt + off, topic, tlen); off += tlen;
-    memcpy(pkt + off, payload, plen); off += plen;
-    return off;
-}
-
-/* Build a MQTT DISCONNECT packet (2 bytes) */
-static void mqtt_build_disconnect(uint8_t *pkt)
-{
-    pkt[0] = 0xe0;
-    pkt[1] = 0x00;
+    }
+    return (int32_t)n;
 }
 
 /* --------------------------------------------------------------------------
- * TLS helpers
+ * coreMQTT event callback — we only publish QoS 0, so no inbound packets
+ * are expected.  Log unexpected ones and carry on.
+ * ------------------------------------------------------------------------*/
+
+static void mqtt_event_cb(MQTTContext_t *pCtx,
+                          MQTTPacketInfo_t *pPktInfo,
+                          MQTTDeserializedInfo_t *pDeserInfo)
+{
+    (void)pCtx;
+    (void)pDeserInfo;
+    fprintf(stderr, "tropic01-aws-pub: unexpected MQTT packet type 0x%02x\n",
+            pPktInfo->type);
+}
+
+/* --------------------------------------------------------------------------
+ * coreMQTT time function — milliseconds since boot (monotonic)
+ * ------------------------------------------------------------------------*/
+
+static uint32_t get_time_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint32_t)(ts.tv_sec * 1000UL + ts.tv_nsec / 1000000UL);
+}
+
+/* --------------------------------------------------------------------------
+ * OpenSSL helpers
  * ------------------------------------------------------------------------*/
 
 static void ssl_print_errors(const char *ctx)
@@ -241,7 +221,7 @@ int main(int argc, char *argv[])
 
     int ret = 1;
 
-    /* --- OpenSSL init ---------------------------------------------------- */
+    /* --- OpenSSL TLS context -------------------------------------------- */
     SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
     if (!ctx) {
         ssl_print_errors("SSL_CTX_new");
@@ -250,14 +230,12 @@ int main(int argc, char *argv[])
 
     SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
 
-    /* Load Amazon Root CA */
     if (!SSL_CTX_load_verify_locations(ctx, ca_file, NULL)) {
         ssl_print_errors("SSL_CTX_load_verify_locations (CA)");
         goto out_ctx;
     }
     SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
 
-    /* Load device certificate chain (PEM exported from R-MEM slot 2) */
     if (!SSL_CTX_use_certificate_chain_file(ctx, cert_pem)) {
         ssl_print_errors("SSL_CTX_use_certificate_chain_file");
         goto out_ctx;
@@ -291,61 +269,88 @@ int main(int argc, char *argv[])
     }
 
     SSL_set_fd(ssl, fd);
-    /* SNI — required by AWS IoT */
-    SSL_set_tlsext_host_name(ssl, endpoint);
+    SSL_set_tlsext_host_name(ssl, endpoint);   /* SNI — required by AWS IoT */
 
     if (SSL_connect(ssl) != 1) {
         ssl_print_errors("SSL_connect");
         goto out_ssl;
     }
 
-    /* Verify the server cert CN / SAN matches endpoint */
     if (SSL_get_verify_result(ssl) != X509_V_OK) {
         fprintf(stderr, "tropic01-aws-pub: server certificate verification failed\n");
         goto out_ssl;
     }
 
+    /* --- coreMQTT initialisation ---------------------------------------- */
+    struct NetworkContext netCtx = { .ssl = ssl };
+
+    TransportInterface_t transport = {
+        .pNetworkContext = &netCtx,
+        .send            = tls_send,
+        .recv            = tls_recv,
+        .writev          = NULL,
+    };
+
+    /* Network buffer for coreMQTT to read incoming packets into */
+    static uint8_t mqtt_buf[1024];
+    MQTTFixedBuffer_t fixed_buf = {
+        .pBuffer = mqtt_buf,
+        .size    = sizeof(mqtt_buf),
+    };
+
+    MQTTContext_t mqtt;
+    MQTTStatus_t  mrc;
+
+    mrc = MQTT_Init(&mqtt, &transport, get_time_ms, mqtt_event_cb, &fixed_buf);
+    if (mrc != MQTTSuccess) {
+        fprintf(stderr, "tropic01-aws-pub: MQTT_Init failed (%d)\n", mrc);
+        goto out_ssl;
+    }
+
     /* --- MQTT CONNECT ---------------------------------------------------- */
-    uint8_t pkt[512];
-    int     pkt_len;
+    MQTTConnectInfo_t conn_info = {
+        .cleanSession          = true,
+        .keepAliveSeconds      = 60,
+        .pClientIdentifier     = client_id,
+        .clientIdentifierLength = (uint16_t)strlen(client_id),
+        .pUserName             = NULL,
+        .userNameLength        = 0,
+        .pPassword             = NULL,
+        .passwordLength        = 0,
+    };
 
-    pkt_len = mqtt_build_connect(pkt, sizeof(pkt), client_id);
-    if (pkt_len <= 0) {
-        fprintf(stderr, "tropic01-aws-pub: CONNECT packet too large\n");
-        goto out_ssl;
-    }
-    if (SSL_write(ssl, pkt, pkt_len) <= 0) {
-        ssl_print_errors("SSL_write CONNECT");
-        goto out_ssl;
-    }
-
-    /* Read CONNACK (4 bytes expected) */
-    uint8_t connack[4];
-    int n = SSL_read(ssl, connack, sizeof(connack));
-    if (n < 4 || connack[0] != 0x20 || connack[3] != 0x00) {
-        fprintf(stderr, "tropic01-aws-pub: CONNACK error (bytes=%d rc=%d)\n",
-                n, n >= 4 ? connack[3] : -1);
+    bool session_present = false;
+    mrc = MQTT_Connect(&mqtt, &conn_info, NULL, 5000U, &session_present);
+    if (mrc != MQTTSuccess) {
+        fprintf(stderr, "tropic01-aws-pub: MQTT_Connect failed: %s\n",
+                MQTT_Status_strerror(mrc));
         goto out_ssl;
     }
 
-    /* --- MQTT PUBLISH ---------------------------------------------------- */
-    pkt_len = mqtt_build_publish(pkt, sizeof(pkt), topic, payload);
-    if (pkt_len <= 0) {
-        fprintf(stderr, "tropic01-aws-pub: PUBLISH packet too large\n");
-        goto out_ssl;
-    }
-    if (SSL_write(ssl, pkt, pkt_len) <= 0) {
-        ssl_print_errors("SSL_write PUBLISH");
-        goto out_ssl;
+    /* --- MQTT PUBLISH (QoS 0) ------------------------------------------- */
+    MQTTPublishInfo_t pub_info = {
+        .qos             = MQTTQoS0,
+        .retain          = false,
+        .dup             = false,
+        .pTopicName      = topic,
+        .topicNameLength = (uint16_t)strlen(topic),
+        .pPayload        = payload,
+        .payloadLength   = strlen(payload),
+    };
+
+    /* packetId is unused for QoS 0 */
+    mrc = MQTT_Publish(&mqtt, &pub_info, 0U);
+    if (mrc != MQTTSuccess) {
+        fprintf(stderr, "tropic01-aws-pub: MQTT_Publish failed: %s\n",
+                MQTT_Status_strerror(mrc));
+        goto out_disconnect;
     }
 
     fprintf(stdout, "tropic01-aws-pub: published to %s\n", topic);
-
-    /* --- MQTT DISCONNECT ------------------------------------------------- */
-    mqtt_build_disconnect(pkt);
-    SSL_write(ssl, pkt, 2);
-
     ret = 0;
+
+out_disconnect:
+    MQTT_Disconnect(&mqtt);
 
 out_ssl:
     SSL_shutdown(ssl);

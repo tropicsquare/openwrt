@@ -21,7 +21,7 @@ define Package/tropic01-aws
   CATEGORY:=Utilities
   TITLE:=TROPIC01 AWS IoT Core client
   URL:=https://github.com/tropicsquare/libtropic-pkcs11
-  DEPENDS:=+libtropic-pkcs11 +pkcs11-provider +libopenssl
+  DEPENDS:=+libtropic-pkcs11 +pkcs11-provider +libopenssl +coreMQTT
   PKGARCH:=aarch64_cortex-a53
 endef
 
@@ -58,11 +58,12 @@ endef
 define Build/Compile
 	$(TARGET_CC) $(TARGET_CFLAGS) \
 		-I$(STAGING_DIR)/usr/include \
+		-I$(STAGING_DIR)/usr/include/coreMQTT \
 		-o $(PKG_BUILD_DIR)/tropic01-aws-pub \
 		$(PKG_BUILD_DIR)/tropic01-aws-pub.c \
 		$(TARGET_LDFLAGS) \
 		-L$(STAGING_DIR)/usr/lib \
-		-lssl -lcrypto
+		-lcoreMQTT -lssl -lcrypto
 endef
 
 define Package/tropic01-aws/install
