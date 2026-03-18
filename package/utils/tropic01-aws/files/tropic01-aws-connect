@@ -98,7 +98,7 @@ OPENVPN_WAS_RUNNING=0
 
 # --- Stop OpenVPN to release TROPIC01 SPI bus ---
 if [ "$NO_OPENVPN" = "0" ] && [ -f "$OPENVPN_INIT" ]; then
-    if pgrep -x openvpn >/dev/null 2>&1; then
+    if pidof openvpn >/dev/null 2>&1; then
         OPENVPN_WAS_RUNNING=1
         log "Stopping OpenVPN to release TROPIC01 SPI bus"
         "$OPENVPN_INIT" stop

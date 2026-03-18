@@ -72,6 +72,7 @@ define Package/tropic01-aws/install
 
 	# Shell scripts
 	$(INSTALL_BIN) ./files/tropic01-aws-connect   $(1)/usr/bin/
+	$(INSTALL_BIN) ./files/tropic01-aws-telemetry $(1)/usr/bin/
 	$(INSTALL_BIN) ./files/tropic01-aws-status    $(1)/usr/bin/
 	$(INSTALL_BIN) ./files/tropic01-aws-provision $(1)/usr/bin/
 
