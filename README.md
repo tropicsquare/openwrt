@@ -84,42 +84,221 @@ make4.1+ perl python3.7+ rsync subversion unzip which
    cross-compile toolchain and then cross-compile the GNU/Linux kernel & all chosen
    applications for your target system.
 
-### Enabling MicroE TROPIC01 Support for OpenWrt One
+### TROPIC01 Feature Set — Custom Packages
 
-The OpenWrt One router supports the MicroE TROPIC01 board. To enable this support in your build:
+This fork adds the following packages on top of upstream OpenWrt:
 
-1. Run `make menuconfig` to open the configuration menu
+| Package | Location | Version | Description |
+|---------|----------|---------|-------------|
+| `libtropic` | `package/libs/libtropic` | 3.0.0 | TROPIC01 SDK — SPI/USB transport, ECC, R-MEM, TRNG |
+| `lt-util` | `package/libs/lt-util` | 0.1.0 | CLI tool — key generation, cert provisioning, secure storage |
+| `libtropic-pkcs11` | `package/libs/libtropic-pkcs11` | 0.1.0 | PKCS#11 module exposing TROPIC01 keys as a token |
+| `pkcs11-helper` | `package/libs/pkcs11-helper` | 1.30.0 | PKCS#11 helper library (OpenVPN dependency) |
+| `pkcs11-provider` | `package/libs/pkcs11-provider` | 0.6 | OpenSSL 3.x PKCS#11 provider (for AWS IoT / OpenSSL apps) |
+| `coreMQTT` | `package/libs/coreMQTT` | 2.3.1 | FreeRTOS coreMQTT 3.1.1 client library |
+| `openvpn` | `package/network/vpn/openvpn` | upstream + patches | OpenVPN with PKCS#11 support + TROPIC01 procd tuning |
+| `tropic01-aws` | `package/utils/tropic01-aws` | 0.1.0 | AWS IoT Core MQTT client — publishes telemetry via TROPIC01 mTLS |
+| `opensc` | `package/utils/opensc` | 0.26.0 | `pkcs11-tool` for slot inspection and key management |
+| `pkcs11-test` | `package/utils/pkcs11-test` | 1.0.0 | Minimal PKCS#11 smoke-test utility |
 
-2. Navigate to **Target System** and select your appropriate target (e.g., MediaTek ARM)
+---
 
-3. Navigate to **Subtarget** and select **Filogic 8x0 (MT798x)**
+### Hardware Requirements
 
-4. Navigate to **Target Profile** and select **OpenWrt One**
+- **SoC board**: OpenWrt One (MediaTek MT7622, aarch64 cortex-a53) — tested.
+  Any OpenWrt-compatible aarch64 board works with minor DTS changes.
+- **TROPIC01-ES Mikroe Click** wired to the MikroBus connector:
+  - SPI bus: `/dev/spidev2.0` at 1 MHz
+  - Chip-select GPIO: `/dev/gpiochip0` pin **25**
+- (Optional) **TROPIC01 USB dongle** — auto-detected via `kmod-usb-acm`
 
-5. Navigate to **Kernel modules** → **SPI Support** and enable:
-   - `kmod-spi-dev` - User mode SPI device driver (required for TROPIC01 SPI communication)
+---
 
-6. (Optional) For USB dongle with TROPIC01, navigate to **Kernel modules** → **USB Support** and enable:
-   - `kmod-usb-acm` - USB Abstract Control Model (CDC ACM) support for TROPIC01 USB dongle
+### Build — Step by Step
 
-7. Navigate to **Libraries** and enable:
-   - `libtropic` - MicroE TROPIC01 library for secure element communication
+#### 1. Prerequisites
 
-8. Navigate to **Utilities** and enable:
-   - `lt-util` - TROPIC01 utility for cryptographic operations and device management
+```sh
+# Debian / Ubuntu
+sudo apt-get install -y build-essential clang flex bison g++ gawk \
+  gcc-multilib gettext git libncurses-dev libssl-dev python3-distutils \
+  python3-setuptools rsync swig unzip zlib1g-dev file wget
+```
 
-9.  (Optional) For development and debugging, navigate to **Utilities** and enable:
-   - `spidev-test` - SPI device testing utility
+Full dependency list: [OpenWrt Build System Setup](https://openwrt.org/docs/guide-developer/build-system/install-buildsystem)
 
-10. Save your configuration and exit
+#### 2. Clone and Initialise Feeds
 
-11. Build the firmware with `make`
+```sh
+git clone https://github.com/<your-org>/openwrt.git
+cd openwrt
+./scripts/feeds update -a
+./scripts/feeds install -a
+```
 
-The libtropic and lt-util packages provide userspace tools to interface with the
-TROPIC01 secure element for cryptographic operations, key management, and random number
-generation. The kmod-spi-dev module enables userspace access to the SPI bus for
-communication with TROPIC01 via the MikroBus connector on OpenWrt One. For USB dongles,
-the kmod-usb-acm module provides the necessary USB CDC ACM driver support.
+#### 3. Select Target and Packages with `menuconfig`
+
+```sh
+make menuconfig
+```
+
+Navigate through the menus and set the following:
+
+| Menu path | Setting |
+|-----------|---------|
+| **Target System** | `MediaTek Ralink ARM` |
+| **Subtarget** | `Filogic 8x0 (MT798x)` |
+| **Target Profile** | `OpenWrt One` |
+| Kernel modules → SPI Support | `kmod-spi-dev` ✓ |
+| Kernel modules → USB Support | `kmod-usb-acm` ✓ *(USB dongle only)* |
+| Libraries | `libtropic` ✓ |
+| Libraries | `lt-util` ✓ |
+| Libraries | `libtropic-pkcs11` ✓ |
+| Libraries | `pkcs11-helper` ✓ |
+| Libraries | `pkcs11-provider` ✓ *(AWS IoT / OpenSSL 3.x apps)* |
+| Libraries | `coreMQTT` ✓ *(AWS IoT only)* |
+| Network → VPN | `openvpn-openssl` ✓ *(VPN use case)* |
+| Utilities | `tropic01-aws` ✓ *(AWS IoT use case)* |
+| Utilities | `opensc` ✓ *(optional: pkcs11-tool)* |
+| Utilities | `pkcs11-test` ✓ *(optional: smoke tests)* |
+
+Save and exit (`S` → `Exit`).
+
+> **Tip**: Use `make defconfig` after `menuconfig` to fill in defaults for
+> unset options.
+
+#### 4. Build
+
+```sh
+# Full firmware image (parallel)
+make -j$(nproc)
+
+# Build a single package only
+make package/libs/libtropic/compile V=s
+make package/libs/libtropic-pkcs11/compile V=s
+make package/utils/tropic01-aws/compile V=s
+```
+
+The firmware image appears at `bin/targets/<target>/<subtarget>/`.
+
+#### 5. Flash
+
+```sh
+# Via LuCI web interface: System → Backup / Flash Firmware
+# Or via sysupgrade over SSH:
+scp bin/targets/.../...-sysupgrade.bin root@<router-ip>:/tmp/
+ssh root@<router-ip> 'sysupgrade /tmp/*-sysupgrade.bin'
+```
+
+---
+
+### Post-Build Configuration
+
+#### Verify TROPIC01 Connectivity
+
+```sh
+ssh root@<router-ip> 'lt-util -l'
+# Expected: lines containing "LT_OK"
+```
+
+#### OpenVPN with Hardware Key
+
+1. Copy `tropic01-client.ovpn.example` → `tropic01-client.conf` and fill in
+   `<VPN_SERVER_IP>`, your CA cert, device cert, and TLS static key.
+2. Deploy to the router:
+   ```sh
+   scp tropic01-client.conf root@<router-ip>:/etc/openvpn/
+   ```
+3. Find the PKCS#11 object ID:
+   ```sh
+   ssh root@<router-ip> \
+     'openvpn --show-pkcs11-ids /usr/lib/libtropic_pkcs11.so 2>&1' \
+     | grep "Serialized id"
+   ```
+4. Patch `pkcs11-id` in the conf file with the value from step 3.
+5. Start OpenVPN:
+   ```sh
+   ssh root@<router-ip> '/etc/init.d/openvpn enable && /etc/init.d/openvpn start'
+   ```
+
+See [TROPIC01_VPN_ROUTER_SETUP.md](TROPIC01_VPN_ROUTER_SETUP.md) for the full
+provisioning workflow.
+
+#### AWS IoT Core
+
+Configure the UCI options on the router:
+
+```sh
+uci set tropic01-aws.main.endpoint='<your-id>.iot.<region>.amazonaws.com'
+uci set tropic01-aws.main.client_id='tropic01-router'
+uci set tropic01-aws.main.topic='dt/tropic01-router/messages/events/'
+uci set tropic01-aws.main.telemetry_interval='300'  # seconds
+uci commit tropic01-aws
+```
+
+Deploy credentials (generated during provisioning):
+
+```sh
+# Amazon Root CA
+scp AWS/AmazonRootCA1.pem root@<router-ip>:/etc/ssl/tropic01-aws/
+
+# Device certificate (obtained from AWS IoT Console after CSR registration)
+scp <device-cert>.pem.crt root@<router-ip>:/etc/ssl/tropic01-aws/device.pem
+```
+
+Run the provisioning script once to generate the device key in TROPIC01:
+
+```sh
+ssh root@<router-ip> 'tropic01-aws-provision'
+```
+
+Start the service:
+
+```sh
+ssh root@<router-ip> '/etc/init.d/tropic01-aws enable && /etc/init.d/tropic01-aws start'
+```
+
+See [TROPIC01_SOLUTION_DESCRIPTION.md](TROPIC01_SOLUTION_DESCRIPTION.md) for
+the complete AWS IoT provisioning guide.
+
+#### OpenSSL PKCS#11 Provider
+
+The `pkcs11-provider` package installs an OpenSSL 3.x provider that exposes
+TROPIC01 keys as standard OpenSSL key objects.  The configuration file is
+deployed to `/etc/ssl/tropic01-aws/openssl-aws.cnf`.  Activate it per-process:
+
+```sh
+OPENSSL_CONF=/etc/ssl/tropic01-aws/openssl-aws.cnf \
+  openssl pkey -engine pkcs11 -inform engine -in "pkcs11:id=%01;type=private" -text
+```
+
+---
+
+### Configuration File Reference
+
+| File on Router | Purpose |
+|---------------|---------|
+| `/etc/openvpn/tropic01-pkcs11-client.conf` | OpenVPN client config (PKCS#11 auth) |
+| `/etc/openvpn/ca.crt` | VPN server CA certificate |
+| `/etc/openvpn/ta.key` | TLS static key (HMAC firewall) |
+| `/etc/ssl/tropic01-aws/openssl-aws.cnf` | OpenSSL PKCS#11 provider config |
+| `/etc/ssl/tropic01-aws/AmazonRootCA1.pem` | Amazon Root CA for AWS IoT TLS |
+| `/etc/ssl/tropic01-aws/device.pem` | Device certificate (PEM) |
+| `/etc/config/tropic01-aws` | UCI config — endpoint, topic, interval |
+
+---
+
+### Detailed Guides
+
+| Guide | Topic |
+|-------|-------|
+| [TROPIC01_VPN_ROUTER_SETUP.md](TROPIC01_VPN_ROUTER_SETUP.md) | End-to-end VPN provisioning workflow |
+| [TROPIC01_SOLUTION_DESCRIPTION.md](TROPIC01_SOLUTION_DESCRIPTION.md) | Architecture overview and AWS IoT setup |
+| [TROPIC01_PKCS11_OPENVPN.md](TROPIC01_PKCS11_OPENVPN.md) | PKCS#11 patch details for OpenVPN |
+| [PKCS11_IMPLEMENTATION_SUMMARY.md](PKCS11_IMPLEMENTATION_SUMMARY.md) | PKCS#11 module implementation notes |
+| [PKCS11_DATA_OPERATIONS.md](PKCS11_DATA_OPERATIONS.md) | R-MEM data read/write via PKCS#11 |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | How to contribute |
+| [SECURITY.md](SECURITY.md) | Vulnerability reporting |
 
 ### Related Repositories
 

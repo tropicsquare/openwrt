@@ -5,6 +5,7 @@
 /dl
 /.config
 /.config.old
+/.config.libtropic
 /.toolchain_build_ver
 /bin
 /build_dir
@@ -21,8 +22,34 @@
 /*.patch
 /llvm-bpf*
 key-build*
+
+# --- Private keys & certificates (never commit real credentials) ---
 private-key.pem
 public-key.pem
+*.key
+*.p12
+*.pfx
+awsiot.csr
+/AWS/*.pem.crt
+
+# --- OpenVPN configs with embedded credentials ---
+tropic01-client.ovpn
+tropic01-usb.ovpn
+*.ovpn
+
+# --- Firmware / system backups ---
+backup-*.tar.gz
+fw-backup-*.tar.gz
+*.tar.gz
+*.tar.bz2
+*.tar.xz
+*.tar.zst
+
+# --- Compiled test binaries (root-level) ---
+/test-pkcs11-full
+/test-pkcs11-info
+/test-slot-list
+
 *.orig
 *.rej
 *~
